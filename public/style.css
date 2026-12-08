@@ -88,11 +88,16 @@
 {
     margin-bottom: 6px;
     font-size: 15px;
+    color: #444;
+}
+
+.busDelay
+{
     font-weight: bold;
     color: #2e7d32;
 }
 
-.busStatusLate
+.busDelayLate
 {
     color: #c62828;
 }
@@ -102,6 +107,16 @@
     margin-bottom: 2px;
     font-size: 13px;
     color: #666;
+}
+
+.scheduledHeading
+{
+    margin-top: 8px;
+}
+
+.busOccupancy
+{
+    white-space: nowrap;
 }
 
 .leaflet-control.sidePanel

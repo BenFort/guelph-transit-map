@@ -8,12 +8,16 @@ let trips = [];
 let shapes = [];
 let stops = [];
 let stopTimes = [];
+let calendar = [];
+let calendarDates = [];
 
 const VEHICLE_POSITIONS_MAX_AGE_MS = 4 * 1000;
 const TRIP_UPDATES_MAX_AGE_MS = 30 * 1000;
 const FEED_TIMEOUT_MS = 10 * 1000;
 const MAX_STOP_ARRIVALS = 5;
 const MAX_NEXT_STOPS = 5;
+const MAX_SCHEDULED_ARRIVALS = 3;
+const WEEKDAY_COLUMNS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
 let root = protobuf.loadSync('gtfs-realtime.proto');
 let FeedMessage = root.lookupType("transit_realtime.FeedMessage");
@@ -67,6 +71,12 @@ async function UpdateArrays()
 
         let timesFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'stop_times.txt').buffer();
         stopTimes = parse(timesFileBuffer.toString(), { columns: true });
+
+        let calendarFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'calendar.txt').buffer();
+        calendar = parse(calendarFileBuffer.toString(), { columns: true });
+
+        let calendarDatesFileBuffer = await unzippedFileBuffer.files.find(x => x.path === 'calendar_dates.txt').buffer();
+        calendarDates = parse(calendarDatesFileBuffer.toString(), { columns: true });
     }
 }
 
@@ -171,6 +181,13 @@ function GetServiceDayStart(startDate)
     return (noonUtcMs - torontoOffsetMs) / 1000 - 12 * 60 * 60;
 }
 
+// GTFS schedule times can pass 24:00:00 for trips that run after midnight
+function GetScheduleSeconds(scheduleTime)
+{
+    let [hours, minutes, seconds] = scheduleTime.split(':').map(Number);
+    return hours * 3600 + minutes * 60 + seconds;
+}
+
 function GetDelaySeconds(tripUpdate, upcomingStop)
 {
     let scheduledStop = stopTimes.find(stopTime => stopTime.trip_id === tripUpdate.trip.tripId && Number(stopTime.stop_sequence) === upcomingStop.stopSequence);
@@ -180,9 +197,30 @@ function GetDelaySeconds(tripUpdate, upcomingStop)
         return null;
     }
 
-    let [hours, minutes, seconds] = scheduledStop.arrival_time.split(':').map(Number);
+    return upcomingStop.arrivalTime - (GetServiceDayStart(tripUpdate.trip.startDate) + GetScheduleSeconds(scheduledStop.arrival_time));
+}
 
-    return upcomingStop.arrivalTime - (GetServiceDayStart(tripUpdate.trip.startDate) + hours * 3600 + minutes * 60 + seconds);
+// The date in Guelph as YYYYMMDD, as the timetable writes dates
+function GetTorontoDate(timeMs)
+{
+    let parts = {};
+    TorontoTimeFormatter.formatToParts(new Date(timeMs)).forEach(part => parts[part.type] = part.value);
+    return parts.year + parts.month.padStart(2, '0') + parts.day.padStart(2, '0');
+}
+
+// The timetable services running on a date: those its calendar runs that weekday, with that date's additions and removals
+function GetActiveServiceIds(serviceDate)
+{
+    let weekday = WEEKDAY_COLUMNS[new Date(Date.UTC(Number(serviceDate.slice(0, 4)), Number(serviceDate.slice(4, 6)) - 1, Number(serviceDate.slice(6, 8)))).getUTCDay()];
+    let serviceIds = new Set(calendar
+        .filter(service => service[weekday] === '1' && service.start_date <= serviceDate && serviceDate <= service.end_date)
+        .map(service => service.service_id));
+
+    calendarDates
+        .filter(calendarDate => calendarDate.date === serviceDate)
+        .forEach(calendarDate => calendarDate.exception_type === '1' ? serviceIds.add(calendarDate.service_id) : serviceIds.delete(calendarDate.service_id));
+
+    return serviceIds;
 }
 
 app.get('/bus-positions', async function (req, res)
@@ -306,6 +344,7 @@ app.get('/stop-arrivals', async function (req, res)
                 routeShortName: route?.route_short_name ?? '?',
                 routeColour: route?.route_color ?? '000000',
                 tripHeadsign: trips.find(trip => trip.trip_id === tripUpdate.trip.tripId)?.trip_headsign ?? '',
+                tripId: tripUpdate.trip.tripId,
                 arrivalTime: upcomingStop.arrivalTime
             });
         }
@@ -320,15 +359,82 @@ app.get('/stop-arrivals', async function (req, res)
     }
 });
 
+// Timetable arrivals at a stop for the rest of today. Optional, and may be repeated: routeShortName and tripHeadsign
+// limit it to those routes or trips (none means all routes), and excludeTripId leaves out trips already shown live
+app.get('/stop-schedule', async function (req, res)
+{
+    try
+    {
+        let routeShortNames = [].concat(req.query.routeShortName ?? []);
+        let tripHeadsigns = [].concat(req.query.tripHeadsign ?? []);
+        let isAllRoutes = routeShortNames.length === 0 && tripHeadsigns.length === 0;
+        let excludedTripIds = new Set([].concat(req.query.excludeTripId ?? []));
+
+        // Trips the live feed has cancelled or that are skipping this stop. The timetable alone still works if the feed is down
+        let tripUpdateEntities = await GetTripUpdateEntities().catch(() => []);
+        tripUpdateEntities
+            .map(entity => entity.tripUpdate)
+            .filter(tripUpdate => tripUpdate?.trip.tripId && (tripUpdate.trip.scheduleRelationship === 'CANCELED' ||
+                tripUpdate.stopTimeUpdate?.some(stopTimeUpdate => stopTimeUpdate.stopId === req.query.stopId && stopTimeUpdate.scheduleRelationship === 'SKIPPED')))
+            .forEach(tripUpdate => excludedTripIds.add(tripUpdate.trip.tripId));
+
+        // Trips after midnight belong to the day before, so yesterday's service is checked too
+        let now = Date.now();
+        let serviceDays = [now - 24 * 60 * 60 * 1000, now].map(GetTorontoDate).map(serviceDate => (
+        {
+            dayStart: GetServiceDayStart(serviceDate),
+            serviceIds: GetActiveServiceIds(serviceDate)
+        }));
+
+        let arrivals = [];
+
+        stopTimes
+            .filter(stopTime => stopTime.stop_id === req.query.stopId && stopTime.arrival_time && !excludedTripIds.has(stopTime.trip_id))
+            .forEach(stopTime =>
+            {
+                let trip = trips.find(trip => trip.trip_id === stopTime.trip_id);
+                let route = routes.find(route => route.route_id === trip?.route_id);
+
+                if (!trip || !route || !(isAllRoutes || routeShortNames.includes(route.route_short_name) || tripHeadsigns.includes(trip.trip_headsign)))
+                {
+                    return;
+                }
+
+                serviceDays
+                    .filter(serviceDay => serviceDay.serviceIds.has(trip.service_id))
+                    .map(serviceDay => serviceDay.dayStart + GetScheduleSeconds(stopTime.arrival_time))
+                    .filter(arrivalTime => arrivalTime >= now / 1000)
+                    .forEach(arrivalTime => arrivals.push(
+                    {
+                        routeShortName: route.route_short_name,
+                        routeColour: route.route_color,
+                        tripHeadsign: trip.trip_headsign,
+                        arrivalTime: arrivalTime
+                    }));
+            });
+
+        arrivals.sort((arrivalA, arrivalB) => arrivalA.arrivalTime - arrivalB.arrivalTime);
+        res.json(arrivals.slice(0, MAX_SCHEDULED_ARRIVALS));
+    }
+    catch (error)
+    {
+        console.error('An error occurred when getting the stop schedule:\n', error.stack);
+        res.status(502).json([]);
+    }
+});
+
 app.get('/bus-trip', async function (req, res)
 {
     try
     {
         let tripUpdate = (await GetTripUpdates()).find(tripUpdate => tripUpdate.trip.tripId === req.query.tripId);
         let upcomingStops = tripUpdate ? GetUpcomingStops(tripUpdate) : [];
+        // How full the bus is. Not every bus reports it
+        let vehicle = (await GetVehiclePositions()).find(entity => entity.vehicle?.trip?.tripId === req.query.tripId)?.vehicle;
 
         res.json(
         {
+            occupancyStatus: vehicle?.occupancyStatus ?? null,
             delaySeconds: upcomingStops.length > 0 ? GetDelaySeconds(tripUpdate, upcomingStops[0]) : null,
             nextStops: upcomingStops.slice(0, MAX_NEXT_STOPS).map(upcomingStop => (
             {
@@ -340,7 +446,7 @@ app.get('/bus-trip', async function (req, res)
     catch (error)
     {
         console.error('An error occurred when getting the bus trip:\n', error.stack);
-        res.status(502).json({ delaySeconds: null, nextStops: [] });
+        res.status(502).json({ occupancyStatus: null, delaySeconds: null, nextStops: [] });
     }
 });
 
