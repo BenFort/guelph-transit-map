@@ -9,14 +9,11 @@ let shapes = [];
 let stops = [];
 let stopTimes = [];
 
+const VEHICLE_POSITIONS_MAX_AGE_MS = 4 * 1000;
 const TRIP_UPDATES_MAX_AGE_MS = 30 * 1000;
-const TRIP_UPDATES_TIMEOUT_MS = 10 * 1000;
+const FEED_TIMEOUT_MS = 10 * 1000;
 const MAX_STOP_ARRIVALS = 5;
 const MAX_NEXT_STOPS = 5;
-
-let tripUpdates = [];
-let tripUpdatesFetchedAt = 0;
-let tripUpdatesRequest = null;
 
 let root = protobuf.loadSync('gtfs-realtime.proto');
 let FeedMessage = root.lookupType("transit_realtime.FeedMessage");
@@ -94,36 +91,58 @@ async function GetRouteData(routeId)
     return { routeName: route?.route_short_name ?? '?', routeColour: route?.route_color ?? '000000' };
 }
 
-// The predictions feed is large, so it is fetched at most once per TRIP_UPDATES_MAX_AGE_MS and shared between requests
-async function GetTripUpdates()
+// Fetches a realtime feed at most once per maxAgeMs. Requests made while it is being fetched share that one fetch,
+// so the city's server is asked once however many people are using the site
+function CreateCachedFeed(url, maxAgeMs)
 {
-    if (Date.now() - tripUpdatesFetchedAt > TRIP_UPDATES_MAX_AGE_MS)
-    {
-        tripUpdatesRequest ??= FetchTripUpdates().finally(() => tripUpdatesRequest = null);
-        await tripUpdatesRequest;
-    }
+    let entities = [];
+    let fetchedAt = 0;
+    let request = null;
 
-    return tripUpdates;
+    return async function ()
+    {
+        if (Date.now() - fetchedAt > maxAgeMs)
+        {
+            request ??= FetchFeed(url)
+                .then(fetchedEntities =>
+                {
+                    entities = fetchedEntities;
+                    fetchedAt = Date.now();
+                })
+                .finally(() => request = null);
+            await request;
+        }
+
+        return entities;
+    };
 }
 
-async function FetchTripUpdates()
+async function FetchFeed(url)
 {
-    let tripUpdatesResponse = await fetch('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/tripupdate/tripupdates.pb', { signal: AbortSignal.timeout(TRIP_UPDATES_TIMEOUT_MS) });
-    if (!tripUpdatesResponse.ok)
+    let response = await fetch(url, { signal: AbortSignal.timeout(FEED_TIMEOUT_MS) });
+    if (!response.ok)
     {
-        throw new Error('Trip updates request failed with status ' + tripUpdatesResponse.status);
+        throw new Error('Request for ' + url + ' failed with status ' + response.status);
     }
 
-    let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await tripUpdatesResponse.arrayBuffer())),
+    let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await response.arrayBuffer())),
     {
         enums: String,
         longs: Number
     });
 
-    tripUpdates = (object.entity ?? [])
+    return object.entity ?? [];
+}
+
+let GetVehiclePositions = CreateCachedFeed('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/vehicle/vehiclepositions.pb', VEHICLE_POSITIONS_MAX_AGE_MS);
+let GetTripUpdateEntities = CreateCachedFeed('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/tripupdate/tripupdates.pb', TRIP_UPDATES_MAX_AGE_MS);
+
+// About a third of entries have no trip, and cancelled trips have no useful times
+async function GetTripUpdates()
+{
+    return (await GetTripUpdateEntities())
         .map(entity => entity.tripUpdate)
         .filter(tripUpdate => tripUpdate?.trip.tripId && tripUpdate.trip.scheduleRelationship !== 'CANCELED');
-    tripUpdatesFetchedAt = Date.now();
 }
 
 function GetUpcomingStops(tripUpdate)
@@ -168,17 +187,14 @@ function GetDelaySeconds(tripUpdate, upcomingStop)
 
 app.get('/bus-positions', async function (req, res)
 {
-    let vehiclePositionsResponse = await fetch('https://glphprdtmgtfs.glphtrpcloud.com/tmgtfsrealtimewebservice/vehicle/vehiclepositions.pb');
-    if (vehiclePositionsResponse.ok)
+    try
     {
-        let object = FeedMessage.toObject(FeedMessage.decode(new Uint8Array(await vehiclePositionsResponse.arrayBuffer())));
-        
         let vehicles = [];
-                
-        for (let entityIndex in object.entity)
-        {            
-            let vehicle = object.entity[entityIndex].vehicle;
-            
+
+        for (let entity of await GetVehiclePositions())
+        {
+            let vehicle = entity.vehicle;
+
             const routeData = await GetRouteData(vehicle.trip.routeId);
             const tripHeadsign = trips.find(x => x.trip_id === vehicle.trip.tripId)?.trip_headsign ?? '';
 
@@ -194,6 +210,11 @@ app.get('/bus-positions', async function (req, res)
         }
 
         res.json(vehicles);
+    }
+    catch (error)
+    {
+        console.error('An error occurred when getting bus positions:\n', error.stack);
+        res.status(502).json([]);
     }
 });
 
@@ -328,19 +349,13 @@ app.get('/shape-coords-for-route-id', function (req, res)
     let result = [];
     let shapeIds = new Set();
 
-    if (req.query.routeButtonText === "99 - North")
-    {
-        trips.filter(trip => trip.route_id === req.query.routeId && trip.trip_headsign === "99 Mainline Northbound").forEach(trip => shapeIds.add(trip.shape_id));
-    }
-    else if (req.query.routeButtonText === "99 - South")
-    {
-        trips.filter(trip => trip.route_id === req.query.routeId && trip.trip_headsign === "99 Mainline Southbound").forEach(trip => shapeIds.add(trip.shape_id));
-    }
-    else
-    {
-        trips.filter(trip => trip.route_id === req.query.routeId).forEach(trip => shapeIds.add(trip.shape_id));
-    }
-    
+    // Optional, and may be repeated: only trips with these headsigns, for routes split into several buttons
+    let tripHeadsigns = [].concat(req.query.tripHeadsign ?? []);
+
+    trips
+        .filter(trip => trip.route_id === req.query.routeId && (tripHeadsigns.length === 0 || tripHeadsigns.includes(trip.trip_headsign)))
+        .forEach(trip => shapeIds.add(trip.shape_id));
+
     shapeIds.forEach(shapeId =>
     {
         let shapeCoords = [];

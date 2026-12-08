@@ -27,9 +27,17 @@ const CSS_CLASS_STOP_SEARCH_RESULT_ROUTES = 'stopSearchResultRoutes';
 const CSS_CLASS_STOP_SEARCH_EMPTY = 'stopSearchEmpty';
 const CSS_CLASS_SELECTED_STOP = 'selectedStop';
 const CSS_CLASS_MOBILE = 'mobile';
-const UPDATE_INTERVAL_SEC = 31;
+const UPDATE_INTERVAL_SEC = 5;
 const MAX_STOP_SEARCH_RESULTS = 8;
 const SIDE_PANEL_GAP = 10;
+
+// Route 99 has one button per kind of trip, told apart by trip headsign
+const ROUTE_99_BUTTONS =
+[
+    { buttonText: '99 - North', busLabel: '99N', tripHeadsigns: ['99 Mainline Northbound'] },
+    { buttonText: '99 - South', busLabel: '99S', tripHeadsigns: ['99 Mainline Southbound'] },
+    { buttonText: '99 - Direct', busLabel: '99D', tripHeadsigns: ['99 Direct North GCS', '99 Direct South GCS'] }
+];
 const SHOWN_POI_CLASSES = ['park', 'school', 'college', 'hospital'];
 const SHOWN_TRANSIT_CLASSES = ['airport', 'rail'];
 
@@ -217,11 +225,10 @@ async function InitializeMap()
         {
             AddRouteStopsToSearch(route);
 
-            if (route.routeShortName === '99') 
+            if (route.routeShortName === '99')
             {
-                createRouteToggleButton(route, `${route.routeShortName} - North`, routeToggleButtonsDiv);
-                createRouteToggleButton(route, `${route.routeShortName} - South`, routeToggleButtonsDiv);
-            } 
+                ROUTE_99_BUTTONS.forEach(route99Button => createRouteToggleButton(route, route99Button.buttonText, routeToggleButtonsDiv));
+            }
             else 
             {
                 createRouteToggleButton(route, `${route.routeShortName} - ${route.routeLongName}`, routeToggleButtonsDiv);
@@ -552,32 +559,9 @@ async function UpdateMarkers(fetchNewData)
         const labelText = (bus.routeShortName ?? "").toString();
         if (labelText === "99")
         {
-            const parts = (bus.tripHeadsign || "").split(" ");
-            const suffix = (parts.length > 2) ? parts[2].charAt(0) : "";
-
-            if (suffix === "N")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - North") return true;
-                }
-                return false;
-            }
-
-            if (suffix === "S")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - South") return true;
-                }
-                return false;
-            }
-
-            for (const btn of selectedBtns)
-            {
-                if (btn.innerText.startsWith("99 -")) return true;
-            }
-            return false;
+            // A 99 trip not listed in ROUTE_99_BUTTONS shows with any 99 button
+            let route99Button = FindRoute99ButtonForTrip(bus.tripHeadsign);
+            return [...selectedBtns].some(btn => route99Button ? btn.textContent === route99Button.buttonText : btn.textContent.startsWith('99 -'));
         }
         return selectedBtns.namedItem(labelText);
     }
@@ -594,12 +578,7 @@ async function UpdateMarkers(fetchNewData)
         let labelText = bus.routeShortName;
         if (labelText === '99')
         {
-            let splitHeadsign = bus.tripHeadsign.split(' ');
-
-            if (splitHeadsign.length > 2)
-            {
-                labelText += bus.tripHeadsign.split(' ')[2].charAt(0);
-            }
+            labelText = FindRoute99ButtonForTrip(bus.tripHeadsign)?.busLabel ?? labelText;
         }
 
         let labelFontSize = labelText.length > 2 ? '10px' : '17px';
@@ -688,7 +667,10 @@ async function ToggleRoute(route, btn)
 {
     if (!btn.classList.contains(CSS_CLASS_SELECTED))
     {
-        let response = await fetch('shape-coords-for-route-id?' + new URLSearchParams({ routeId: route.routeId , routeButtonText: btn.textContent}));
+        let shapeParams = new URLSearchParams({ routeId: route.routeId });
+        FindRoute99Button(btn.textContent)?.tripHeadsigns.forEach(tripHeadsign => shapeParams.append('tripHeadsign', tripHeadsign));
+
+        let response = await fetch('shape-coords-for-route-id?' + shapeParams);
         let coordSetList = [];
         if (response.ok)
         {
@@ -783,15 +765,10 @@ async function DisplayStops(route, routeButtonText)
         stops: []
     };
 
-    if (routeButtonText === "99 - North")
+    let route99Button = FindRoute99Button(routeButtonText);
+    if (route99Button)
     {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Northbound");
-        isRoute99 = true;
-
-    }
-    if (routeButtonText === "99 - South")
-    {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Southbound");
+        stopList = (await Promise.all(route99Button.tripHeadsigns.map(GetStopIdsForTripHeadsign))).flat();
         isRoute99 = true;
     }
 
@@ -872,6 +849,16 @@ function CompareRoutes(routeA, routeB)
     {
         return routeA.routeShortName.localeCompare(routeB.routeShortName);
     }
+}
+
+function FindRoute99Button(buttonText)
+{
+    return ROUTE_99_BUTTONS.find(route99Button => route99Button.buttonText === buttonText);
+}
+
+function FindRoute99ButtonForTrip(tripHeadsign)
+{
+    return ROUTE_99_BUTTONS.find(route99Button => route99Button.tripHeadsigns.includes(tripHeadsign));
 }
 
 async function GetStopIdsForTripHeadsign(tripHeadsign)
