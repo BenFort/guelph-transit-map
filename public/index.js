@@ -67,6 +67,7 @@ let displayedStops = [];
 let busPositions = [];
 let allStops = new Map();
 let infoCardRefresh = null;
+let infoCardRequestId = 0;
 // A stop marker that exists only for the card: a searched stop, or a selected stop whose route stops were hidden
 let standaloneStopMarker = null;
 let selectedStopMarker = null;
@@ -453,29 +454,35 @@ function createRouteToggleButton(route, label, routeToggleButtonsDiv) {
     routeToggleButtonsDiv.appendChild(btn);
 }
 
+// Called on every bus update while location is on, so the existing marker is moved rather than replaced. Requests can
+// overlap and finish after location is turned off, so they only act while it is still on
 function ShowCurrentLocation(setMapCenter)
 {
-    document.getElementById('currentLocationButtonImage').style.backgroundPosition = '0 0';
-    
-    if (locationMarker)
+    if (setMapCenter)
     {
-        locationMarker.remove();
+        document.getElementById('currentLocationButtonImage').style.backgroundPosition = '0 0';
     }
 
     if (navigator.geolocation)
     {
         navigator.geolocation.getCurrentPosition(position =>
         {
+            if (!showLocation)
+            {
+                return;
+            }
+
             let pos =
             {
                 lat: position.coords.latitude,
                 lng: position.coords.longitude
             };
-            
-            locationMarker = L.marker(pos,
+
+            locationMarker ??= L.marker(pos,
             {
                 icon: L.icon({ iconUrl: 'current_location.png', iconSize: [30, 30], iconAnchor: [15, 30] })
-            }).addTo(map);
+            });
+            locationMarker.setLatLng(pos).addTo(map);
             
             if (setMapCenter)
             {
@@ -486,6 +493,11 @@ function ShowCurrentLocation(setMapCenter)
         },
         error =>
         {
+            if (!showLocation)
+            {
+                return;
+            }
+
             showLocation = false;
             alert('Could not get your location: ' + error.message);
         },
@@ -931,8 +943,8 @@ function CreateInfoCard()
     return infoCardDiv;
 }
 
-// createContent builds the card body. Only the most recently shown item may fill the card, so a slow
-// response for an earlier click can't replace a newer one
+// createContent builds the card body. Only the most recent refresh of the most recently shown item may fill the card,
+// so a slow response for an earlier click or an earlier refresh can't replace a newer one
 async function ShowInfoCard(title, createContent, stopMarker = null)
 {
     if (standaloneStopMarker !== stopMarker)
@@ -948,8 +960,9 @@ async function ShowInfoCard(title, createContent, stopMarker = null)
 
     let refresh = async () =>
     {
+        let requestId = ++infoCardRequestId;
         let content = await createContent();
-        if (infoCardRefresh === refresh)
+        if (infoCardRefresh === refresh && requestId === infoCardRequestId)
         {
             document.getElementById('infoCardBody').replaceChildren(content);
         }
@@ -1163,14 +1176,14 @@ async function CreateStopArrivals(stopId)
     let selectedRouteArrivals = arrivals.filter(arrival => IsTripInSelectedRoutes(arrival.routeShortName, arrival.tripHeadsign));
     if (selectedRouteArrivals.length === 0 || arrivals.length <= MAX_LIVE_ARRIVALS_WITHOUT_SCHEDULE)
     {
-        arrivalsDiv.appendChild(await CreateScheduledArrivals(stopId, arrivals));
+        arrivalsDiv.appendChild(await CreateScheduledArrivals(stopId));
     }
 
     return arrivalsDiv;
 }
 
-// Timetable times for the selected routes (or all routes when none are selected), leaving out buses already shown live
-async function CreateScheduledArrivals(stopId, liveArrivals)
+// Timetable times for the selected routes (or all routes when none are selected), leaving out buses with live times
+async function CreateScheduledArrivals(stopId)
 {
     let scheduleDiv = document.createElement('div');
     let params = new URLSearchParams({ stopId });
@@ -1190,8 +1203,6 @@ async function CreateScheduledArrivals(stopId, liveArrivals)
             routeLabels.push(btn.id);
         }
     }
-
-    liveArrivals.forEach(arrival => params.append('excludeTripId', arrival.tripId));
 
     let heading = document.createElement('div');
     heading.classList.add(CSS_CLASS_NEXT_STOPS_HEADING, CSS_CLASS_SCHEDULED_HEADING);

@@ -344,7 +344,6 @@ app.get('/stop-arrivals', async function (req, res)
                 routeShortName: route?.route_short_name ?? '?',
                 routeColour: route?.route_color ?? '000000',
                 tripHeadsign: trips.find(trip => trip.trip_id === tripUpdate.trip.tripId)?.trip_headsign ?? '',
-                tripId: tripUpdate.trip.tripId,
                 arrivalTime: upcomingStop.arrivalTime
             });
         }
@@ -360,7 +359,7 @@ app.get('/stop-arrivals', async function (req, res)
 });
 
 // Timetable arrivals at a stop for the rest of today. Optional, and may be repeated: routeShortName and tripHeadsign
-// limit it to those routes or trips (none means all routes), and excludeTripId leaves out trips already shown live
+// limit it to those routes or trips (none means all routes)
 app.get('/stop-schedule', async function (req, res)
 {
     try
@@ -368,14 +367,15 @@ app.get('/stop-schedule', async function (req, res)
         let routeShortNames = [].concat(req.query.routeShortName ?? []);
         let tripHeadsigns = [].concat(req.query.tripHeadsign ?? []);
         let isAllRoutes = routeShortNames.length === 0 && tripHeadsigns.length === 0;
-        let excludedTripIds = new Set([].concat(req.query.excludeTripId ?? []));
+        let excludedTripIds = new Set();
 
-        // Trips the live feed has cancelled or that are skipping this stop. The timetable alone still works if the feed is down
+        // Trips the live feed has cancelled, or has live times for at this stop (or is skipping it), aren't timetable
+        // arrivals. The timetable alone still works if the feed is down
         let tripUpdateEntities = await GetTripUpdateEntities().catch(() => []);
         tripUpdateEntities
             .map(entity => entity.tripUpdate)
             .filter(tripUpdate => tripUpdate?.trip.tripId && (tripUpdate.trip.scheduleRelationship === 'CANCELED' ||
-                tripUpdate.stopTimeUpdate?.some(stopTimeUpdate => stopTimeUpdate.stopId === req.query.stopId && stopTimeUpdate.scheduleRelationship === 'SKIPPED')))
+                tripUpdate.stopTimeUpdate?.some(stopTimeUpdate => stopTimeUpdate.stopId === req.query.stopId)))
             .forEach(tripUpdate => excludedTripIds.add(tripUpdate.trip.tripId));
 
         // Trips after midnight belong to the day before, so yesterday's service is checked too
@@ -429,8 +429,8 @@ app.get('/bus-trip', async function (req, res)
     {
         let tripUpdate = (await GetTripUpdates()).find(tripUpdate => tripUpdate.trip.tripId === req.query.tripId);
         let upcomingStops = tripUpdate ? GetUpcomingStops(tripUpdate) : [];
-        // How full the bus is. Not every bus reports it
-        let vehicle = (await GetVehiclePositions()).find(entity => entity.vehicle?.trip?.tripId === req.query.tripId)?.vehicle;
+        // How full the bus is. Not every bus reports it, and the delay and next stops still show if the vehicle feed is down
+        let vehicle = (await GetVehiclePositions().catch(() => [])).find(entity => entity.vehicle?.trip?.tripId === req.query.tripId)?.vehicle;
 
         res.json(
         {
