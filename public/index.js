@@ -13,8 +13,11 @@ const CSS_CLASS_MAP_TYPE_BUTTON_ACTIVE = 'mapTypeButtonActive';
 const CSS_CLASS_ARRIVAL_ROW = 'arrivalRow';
 const CSS_CLASS_ARRIVAL_TIME = 'arrivalTime';
 const CSS_CLASS_BUS_STATUS = 'busStatus';
-const CSS_CLASS_BUS_STATUS_LATE = 'busStatusLate';
+const CSS_CLASS_BUS_DELAY = 'busDelay';
+const CSS_CLASS_BUS_DELAY_LATE = 'busDelayLate';
 const CSS_CLASS_NEXT_STOPS_HEADING = 'nextStopsHeading';
+const CSS_CLASS_SCHEDULED_HEADING = 'scheduledHeading';
+const CSS_CLASS_BUS_OCCUPANCY = 'busOccupancy';
 const CSS_CLASS_INFO_CARD = 'infoCard';
 const CSS_CLASS_INFO_CARD_HEADER = 'infoCardHeader';
 const CSS_CLASS_INFO_CARD_TITLE = 'infoCardTitle';
@@ -27,9 +30,30 @@ const CSS_CLASS_STOP_SEARCH_RESULT_ROUTES = 'stopSearchResultRoutes';
 const CSS_CLASS_STOP_SEARCH_EMPTY = 'stopSearchEmpty';
 const CSS_CLASS_SELECTED_STOP = 'selectedStop';
 const CSS_CLASS_MOBILE = 'mobile';
-const UPDATE_INTERVAL_SEC = 31;
+const UPDATE_INTERVAL_SEC = 5;
 const MAX_STOP_SEARCH_RESULTS = 8;
+// With this many live arrival times or fewer at a stop, or none for the selected routes, scheduled times are shown too
+const MAX_LIVE_ARRIVALS_WITHOUT_SCHEDULE = 2;
+// How full a bus is, as the feed reports it. Statuses not listed aren't shown
+const OCCUPANCY_TEXT =
+{
+    EMPTY: 'Empty',
+    MANY_SEATS_AVAILABLE: 'Many seats available',
+    FEW_SEATS_AVAILABLE: 'Few seats available',
+    STANDING_ROOM_ONLY: 'Standing room only',
+    CRUSHED_STANDING_ROOM_ONLY: 'Very full, standing room only',
+    FULL: 'Full',
+    NOT_ACCEPTING_PASSENGERS: 'Not taking passengers'
+};
 const SIDE_PANEL_GAP = 10;
+
+// Route 99 has one button per kind of trip, told apart by trip headsign
+const ROUTE_99_BUTTONS =
+[
+    { buttonText: '99 - North', busLabel: '99N', tripHeadsigns: ['99 Mainline Northbound'] },
+    { buttonText: '99 - South', busLabel: '99S', tripHeadsigns: ['99 Mainline Southbound'] },
+    { buttonText: '99 - Direct', busLabel: '99D', tripHeadsigns: ['99 Direct North GCS', '99 Direct South GCS'] }
+];
 const SHOWN_POI_CLASSES = ['park', 'school', 'college', 'hospital'];
 const SHOWN_TRANSIT_CLASSES = ['airport', 'rail'];
 
@@ -43,6 +67,7 @@ let displayedStops = [];
 let busPositions = [];
 let allStops = new Map();
 let infoCardRefresh = null;
+let infoCardRequestId = 0;
 // A stop marker that exists only for the card: a searched stop, or a selected stop whose route stops were hidden
 let standaloneStopMarker = null;
 let selectedStopMarker = null;
@@ -217,11 +242,10 @@ async function InitializeMap()
         {
             AddRouteStopsToSearch(route);
 
-            if (route.routeShortName === '99') 
+            if (route.routeShortName === '99')
             {
-                createRouteToggleButton(route, `${route.routeShortName} - North`, routeToggleButtonsDiv);
-                createRouteToggleButton(route, `${route.routeShortName} - South`, routeToggleButtonsDiv);
-            } 
+                ROUTE_99_BUTTONS.forEach(route99Button => createRouteToggleButton(route, route99Button.buttonText, routeToggleButtonsDiv));
+            }
             else 
             {
                 createRouteToggleButton(route, `${route.routeShortName} - ${route.routeLongName}`, routeToggleButtonsDiv);
@@ -430,29 +454,35 @@ function createRouteToggleButton(route, label, routeToggleButtonsDiv) {
     routeToggleButtonsDiv.appendChild(btn);
 }
 
+// Called on every bus update while location is on, so the existing marker is moved rather than replaced. Requests can
+// overlap and finish after location is turned off, so they only act while it is still on
 function ShowCurrentLocation(setMapCenter)
 {
-    document.getElementById('currentLocationButtonImage').style.backgroundPosition = '0 0';
-    
-    if (locationMarker)
+    if (setMapCenter)
     {
-        locationMarker.remove();
+        document.getElementById('currentLocationButtonImage').style.backgroundPosition = '0 0';
     }
 
     if (navigator.geolocation)
     {
         navigator.geolocation.getCurrentPosition(position =>
         {
+            if (!showLocation)
+            {
+                return;
+            }
+
             let pos =
             {
                 lat: position.coords.latitude,
                 lng: position.coords.longitude
             };
-            
-            locationMarker = L.marker(pos,
+
+            locationMarker ??= L.marker(pos,
             {
                 icon: L.icon({ iconUrl: 'current_location.png', iconSize: [30, 30], iconAnchor: [15, 30] })
-            }).addTo(map);
+            });
+            locationMarker.setLatLng(pos).addTo(map);
             
             if (setMapCenter)
             {
@@ -463,6 +493,11 @@ function ShowCurrentLocation(setMapCenter)
         },
         error =>
         {
+            if (!showLocation)
+            {
+                return;
+            }
+
             showLocation = false;
             alert('Could not get your location: ' + error.message);
         },
@@ -526,6 +561,22 @@ function getBusIconUrl(bearing)
     return iconUrl;
 }
 
+// Whether a trip is on one of the selected route buttons, or any trip when none are selected
+function IsTripInSelectedRoutes(routeShortName, tripHeadsign)
+{
+    const selectedBtns = document.getElementsByClassName(CSS_CLASS_SELECTED);
+    if (selectedBtns.length === 0) return true;
+
+    const labelText = (routeShortName ?? "").toString();
+    if (labelText === "99")
+    {
+        // A 99 trip not listed in ROUTE_99_BUTTONS shows with any 99 button
+        let route99Button = FindRoute99ButtonForTrip(tripHeadsign);
+        return [...selectedBtns].some(btn => route99Button ? btn.textContent === route99Button.buttonText : btn.textContent.startsWith('99 -'));
+    }
+    return selectedBtns.namedItem(labelText) !== null;
+}
+
 async function UpdateMarkers(fetchNewData)
 {
     if (fetchNewData)
@@ -543,48 +594,9 @@ async function UpdateMarkers(fetchNewData)
     });
     busPositionMarkers = [];
 
-    const selectedBtns = document.getElementsByClassName(CSS_CLASS_SELECTED);
-
-    function shouldShowBus(bus)
-    {
-        if (selectedBtns.length === 0) return true;
-
-        const labelText = (bus.routeShortName ?? "").toString();
-        if (labelText === "99")
-        {
-            const parts = (bus.tripHeadsign || "").split(" ");
-            const suffix = (parts.length > 2) ? parts[2].charAt(0) : "";
-
-            if (suffix === "N")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - North") return true;
-                }
-                return false;
-            }
-
-            if (suffix === "S")
-            {
-                for (const btn of selectedBtns)
-                {
-                    if (btn.innerText === "99 - South") return true;
-                }
-                return false;
-            }
-
-            for (const btn of selectedBtns)
-            {
-                if (btn.innerText.startsWith("99 -")) return true;
-            }
-            return false;
-        }
-        return selectedBtns.namedItem(labelText);
-    }
-
     busPositions.forEach(bus =>
     {
-        if (!shouldShowBus(bus))
+        if (!IsTripInSelectedRoutes(bus.routeShortName, bus.tripHeadsign))
         {
             return;
         }
@@ -594,12 +606,7 @@ async function UpdateMarkers(fetchNewData)
         let labelText = bus.routeShortName;
         if (labelText === '99')
         {
-            let splitHeadsign = bus.tripHeadsign.split(' ');
-
-            if (splitHeadsign.length > 2)
-            {
-                labelText += bus.tripHeadsign.split(' ')[2].charAt(0);
-            }
+            labelText = FindRoute99ButtonForTrip(bus.tripHeadsign)?.busLabel ?? labelText;
         }
 
         let labelFontSize = labelText.length > 2 ? '10px' : '17px';
@@ -688,7 +695,10 @@ async function ToggleRoute(route, btn)
 {
     if (!btn.classList.contains(CSS_CLASS_SELECTED))
     {
-        let response = await fetch('shape-coords-for-route-id?' + new URLSearchParams({ routeId: route.routeId , routeButtonText: btn.textContent}));
+        let shapeParams = new URLSearchParams({ routeId: route.routeId });
+        FindRoute99Button(btn.textContent)?.tripHeadsigns.forEach(tripHeadsign => shapeParams.append('tripHeadsign', tripHeadsign));
+
+        let response = await fetch('shape-coords-for-route-id?' + shapeParams);
         let coordSetList = [];
         if (response.ok)
         {
@@ -783,15 +793,10 @@ async function DisplayStops(route, routeButtonText)
         stops: []
     };
 
-    if (routeButtonText === "99 - North")
+    let route99Button = FindRoute99Button(routeButtonText);
+    if (route99Button)
     {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Northbound");
-        isRoute99 = true;
-
-    }
-    if (routeButtonText === "99 - South")
-    {
-        stopList = await GetStopIdsForTripHeadsign("99 Mainline Southbound");
+        stopList = (await Promise.all(route99Button.tripHeadsigns.map(GetStopIdsForTripHeadsign))).flat();
         isRoute99 = true;
     }
 
@@ -874,6 +879,16 @@ function CompareRoutes(routeA, routeB)
     }
 }
 
+function FindRoute99Button(buttonText)
+{
+    return ROUTE_99_BUTTONS.find(route99Button => route99Button.buttonText === buttonText);
+}
+
+function FindRoute99ButtonForTrip(tripHeadsign)
+{
+    return ROUTE_99_BUTTONS.find(route99Button => route99Button.tripHeadsigns.includes(tripHeadsign));
+}
+
 async function GetStopIdsForTripHeadsign(tripHeadsign)
 {
     const response = await fetch('stop-ids-for-trip-headsign?' + new URLSearchParams({ tripHeadsign }));
@@ -928,8 +943,8 @@ function CreateInfoCard()
     return infoCardDiv;
 }
 
-// createContent builds the card body. Only the most recently shown item may fill the card, so a slow
-// response for an earlier click can't replace a newer one
+// createContent builds the card body. Only the most recent refresh of the most recently shown item may fill the card,
+// so a slow response for an earlier click or an earlier refresh can't replace a newer one
 async function ShowInfoCard(title, createContent, stopMarker = null)
 {
     if (standaloneStopMarker !== stopMarker)
@@ -945,8 +960,9 @@ async function ShowInfoCard(title, createContent, stopMarker = null)
 
     let refresh = async () =>
     {
+        let requestId = ++infoCardRequestId;
         let content = await createContent();
-        if (infoCardRefresh === refresh)
+        if (infoCardRefresh === refresh && requestId === infoCardRequestId)
         {
             document.getElementById('infoCardBody').replaceChildren(content);
         }
@@ -1133,6 +1149,7 @@ async function SelectSearchedStop(stop)
 async function CreateStopArrivals(stopId)
 {
     let arrivalsDiv = document.createElement('div');
+    let arrivals = [];
 
     try
     {
@@ -1142,21 +1159,79 @@ async function CreateStopArrivals(stopId)
             throw new Error('Failed to fetch stop arrivals');
         }
 
-        let arrivals = await response.json();
+        arrivals = await response.json();
 
         if (arrivals.length === 0)
         {
             arrivalsDiv.textContent = 'No live arrival times available';
         }
 
-        arrivals.forEach(arrival => arrivalsDiv.appendChild(CreateArrivalRow(arrival.tripHeadsign || arrival.routeShortName, arrival.arrivalTime, arrival.routeColour)));
+        arrivals.forEach(arrival => arrivalsDiv.appendChild(CreateArrivalRow(arrival.tripHeadsign || arrival.routeShortName, FormatArrivalTime(arrival.arrivalTime), arrival.routeColour)));
     }
     catch (error)
     {
         arrivalsDiv.textContent = 'Arrival times are unavailable right now';
     }
 
+    let selectedRouteArrivals = arrivals.filter(arrival => IsTripInSelectedRoutes(arrival.routeShortName, arrival.tripHeadsign));
+    if (selectedRouteArrivals.length === 0 || arrivals.length <= MAX_LIVE_ARRIVALS_WITHOUT_SCHEDULE)
+    {
+        arrivalsDiv.appendChild(await CreateScheduledArrivals(stopId));
+    }
+
     return arrivalsDiv;
+}
+
+// Timetable times for the selected routes (or all routes when none are selected), leaving out buses with live times
+async function CreateScheduledArrivals(stopId)
+{
+    let scheduleDiv = document.createElement('div');
+    let params = new URLSearchParams({ stopId });
+    let routeLabels = [];
+
+    for (let btn of document.getElementsByClassName(CSS_CLASS_SELECTED))
+    {
+        let route99Button = FindRoute99Button(btn.textContent);
+        if (route99Button)
+        {
+            route99Button.tripHeadsigns.forEach(tripHeadsign => params.append('tripHeadsign', tripHeadsign));
+            routeLabels.push(route99Button.busLabel);
+        }
+        else
+        {
+            params.append('routeShortName', btn.id);
+            routeLabels.push(btn.id);
+        }
+    }
+
+    let heading = document.createElement('div');
+    heading.classList.add(CSS_CLASS_NEXT_STOPS_HEADING, CSS_CLASS_SCHEDULED_HEADING);
+    heading.textContent = routeLabels.length > 0 ? 'Scheduled ' + routeLabels.join(', ') + ' Stops' : 'Scheduled Stops';
+    scheduleDiv.appendChild(heading);
+
+    try
+    {
+        let response = await fetch('stop-schedule?' + params);
+        if (!response.ok)
+        {
+            throw new Error('Failed to fetch stop schedule');
+        }
+
+        let scheduledArrivals = await response.json();
+
+        if (scheduledArrivals.length === 0)
+        {
+            scheduleDiv.append('No more scheduled times today');
+        }
+
+        scheduledArrivals.forEach(arrival => scheduleDiv.appendChild(CreateArrivalRow(arrival.tripHeadsign || arrival.routeShortName, FormatClockTime(arrival.arrivalTime), arrival.routeColour)));
+    }
+    catch (error)
+    {
+        scheduleDiv.append('Scheduled times are unavailable right now');
+    }
+
+    return scheduleDiv;
 }
 
 async function CreateBusTripInfo(tripId)
@@ -1173,19 +1248,38 @@ async function CreateBusTripInfo(tripId)
 
         let busTrip = await response.json();
 
+        // One line with whichever of the delay and how full the bus is are known, e.g. "On time - Many seats available"
+        let statusParts = [];
+
         if (busTrip.delaySeconds !== null)
         {
             let delayMinutes = Math.round(busTrip.delaySeconds / 60);
 
-            let statusDiv = document.createElement('div');
-            statusDiv.classList.add(CSS_CLASS_BUS_STATUS);
-            statusDiv.textContent = FormatDelay(delayMinutes);
+            let delaySpan = document.createElement('span');
+            delaySpan.classList.add(CSS_CLASS_BUS_DELAY);
+            delaySpan.textContent = FormatDelay(delayMinutes);
 
             if (delayMinutes > 0)
             {
-                statusDiv.classList.add(CSS_CLASS_BUS_STATUS_LATE);
+                delaySpan.classList.add(CSS_CLASS_BUS_DELAY_LATE);
             }
 
+            statusParts.push(delaySpan);
+        }
+
+        if (OCCUPANCY_TEXT[busTrip.occupancyStatus])
+        {
+            let occupancySpan = document.createElement('span');
+            occupancySpan.classList.add(CSS_CLASS_BUS_OCCUPANCY);
+            occupancySpan.textContent = OCCUPANCY_TEXT[busTrip.occupancyStatus];
+            statusParts.push(occupancySpan);
+        }
+
+        if (statusParts.length > 0)
+        {
+            let statusDiv = document.createElement('div');
+            statusDiv.classList.add(CSS_CLASS_BUS_STATUS);
+            statusParts.forEach((statusPart, i) => statusDiv.append(i > 0 ? ' - ' : '', statusPart));
             tripInfoDiv.appendChild(statusDiv);
         }
 
@@ -1200,7 +1294,7 @@ async function CreateBusTripInfo(tripId)
             nextStopsHeading.textContent = 'Next stops';
             tripInfoDiv.appendChild(nextStopsHeading);
 
-            busTrip.nextStops.forEach(nextStop => tripInfoDiv.appendChild(CreateArrivalRow(nextStop.stopName, nextStop.arrivalTime, null)));
+            busTrip.nextStops.forEach(nextStop => tripInfoDiv.appendChild(CreateArrivalRow(nextStop.stopName, FormatArrivalTime(nextStop.arrivalTime), null)));
         }
     }
     catch (error)
@@ -1211,7 +1305,7 @@ async function CreateBusTripInfo(tripId)
     return tripInfoDiv;
 }
 
-function CreateArrivalRow(label, arrivalTime, routeColour)
+function CreateArrivalRow(label, timeText, routeColour)
 {
     let row = document.createElement('div');
     row.classList.add(CSS_CLASS_ARRIVAL_ROW);
@@ -1226,10 +1320,16 @@ function CreateArrivalRow(label, arrivalTime, routeColour)
 
     let timeSpan = document.createElement('span');
     timeSpan.classList.add(CSS_CLASS_ARRIVAL_TIME);
-    timeSpan.textContent = FormatArrivalTime(arrivalTime);
+    timeSpan.textContent = timeText;
 
     row.append(labelSpan, timeSpan);
     return row;
+}
+
+// A timetable time as a clock time in Guelph, e.g. 12:45 p.m.
+function FormatClockTime(arrivalTime)
+{
+    return new Date(arrivalTime * 1000).toLocaleTimeString('en-CA', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Toronto' });
 }
 
 function FormatArrivalTime(arrivalTime)
